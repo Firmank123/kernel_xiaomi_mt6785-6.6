@@ -10,6 +10,12 @@ KBUILD_AFLAGS += $(subdir-asflags-y)
 KBUILD_CFLAGS += $(subdir-ccflags-y)
 KBUILD_RUSTFLAGS += $(subdir-rustflags-y)
 
+ifeq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+ifneq ($(filter $(DEVICE_MODULES_REL_DIR)%,$(obj)),)
+LINUXINCLUDE := -I$(DEVICE_MODULES_PATH)/include -I$(DEVICE_MODULES_PATH)/include/uapi $(LINUXINCLUDE)
+endif
+endif
+
 # Figure out what we need to build from the various variables
 # ===========================================================================
 

@@ -766,6 +766,34 @@ drivers-y	:=
 libs-y		:= lib/
 endif # KBUILD_EXTMOD
 
+DEVICE_MODULES_REL_DIR ?= kernel_device_modules-6.6
+DEVICE_MODULES_PATH := $(srctree)/$(DEVICE_MODULES_REL_DIR)
+export DEVICE_MODULES_REL_DIR DEVICE_MODULES_PATH
+
+ifeq ($(KBUILD_EXTMOD),)
+ifeq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+drivers-y += $(DEVICE_MODULES_REL_DIR)/
+ifeq ($(CONFIG_WLAN_DRV_BUILD_IN),y)
+export CONFIG_MTK_COMBO_WIFI_HIF := axi
+export MTK_COMBO_CHIP := CONNAC
+export WLAN_CHIP_ID := 6785
+export CONNAC_VER := 1_0
+export WIFI_IP_SET := 2
+export CONFIG_MTK_WIFI_CONNAC1X := y
+export CONFIG_MTK_WIFI_MDDP_SUPPORT := n
+export MTK_ANDROID_WMT := y
+export MTK_ANDROID_EMI := y
+export BT_PLATFORM := connac1x
+drivers-y += mediatek_modules/connectivity/common/
+drivers-y += mediatek_modules/connectivity/wlan/adaptor/
+drivers-y += mediatek_modules/connectivity/wlan/core/gen4m/
+drivers-y += mediatek_modules/connectivity/bt/mt66xx/wmt/
+drivers-y += mediatek_modules/connectivity/gps/gps_stp/
+drivers-y += mediatek_modules/connectivity/fmradio/
+endif
+endif
+endif
+
 ifndef KBUILD_MIXED_TREE
 # The all: target is the default when no target is given on the
 # command line.
