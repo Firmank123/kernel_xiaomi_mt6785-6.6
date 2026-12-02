@@ -766,6 +766,16 @@ drivers-y	:=
 libs-y		:= lib/
 endif # KBUILD_EXTMOD
 
+DEVICE_MODULES_REL_DIR ?= kernel_device_modules-6.6
+DEVICE_MODULES_PATH := $(srctree)/$(DEVICE_MODULES_REL_DIR)
+export DEVICE_MODULES_REL_DIR DEVICE_MODULES_PATH
+
+ifeq ($(KBUILD_EXTMOD),)
+ifeq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+drivers-y += $(DEVICE_MODULES_REL_DIR)/
+endif
+endif
+
 ifndef KBUILD_MIXED_TREE
 # The all: target is the default when no target is given on the
 # command line.
