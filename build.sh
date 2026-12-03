@@ -211,6 +211,15 @@ package() {
 	[[ -f "$OUT/dtbo.img" ]] && cp "$OUT/dtbo.img" "$stage/dtbo.img"
 
 	sed -i "s|kernel.string=.*|kernel.string=$KERNEL_NAME|" "$stage/anykernel.sh"
+	if [[ -f "$stage/dtb" ]] && ! grep -q 'SPLITIMG/dtb' "$stage/anykernel.sh"; then
+		grep -q '^write_boot;' "$stage/anykernel.sh" ||
+			die "cannot inject dtb handling: '^write_boot;' not found in $stage/anykernel.sh"
+		sed -i '/^write_boot;/i \
+if [ -f "$AKHOME/dtb" ]; then\
+  rm -f "$SPLITIMG/kernel_dtb";\
+  cp -f "$AKHOME/dtb" "$SPLITIMG/dtb";\
+fi;' "$stage/anykernel.sh"
+	fi
 
 	mkdir -p "$SRC_DIR/$ZIP_DIR"
 	zip="$SRC_DIR/$ZIP_DIR/$ZIP_NAME"
