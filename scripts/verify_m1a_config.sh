@@ -53,9 +53,11 @@ for sym in \
 	CONFIG_DEVICE_MODULES_MEDIATEK_WATCHDOG=y \
 	CONFIG_MTK_DRAM_LOG_STORE=y \
 	CONFIG_EROFS_FS=y \
-	CONFIG_F2FS_FS=y; do
+	CONFIG_F2FS_FS=y \
+	CONFIG_UNIX=y; do
 	grep -qx "$sym" "$CFG" || fail "missing $sym in $CFG"
 done
+grep -qE '^CONFIG_CMDLINE=.*printk\.devkmsg=on' "$CFG" || fail "missing printk.devkmsg=on in CONFIG_CMDLINE"
 
 echo "==> Step 3: Required M1a symbols in System.map"
 for fn in \
@@ -67,6 +69,7 @@ for fn in \
 	mt6397_probe \
 	mt6360_probe \
 	ramoops_probe \
+	af_unix_init \
 	erofs_fs_type \
 	f2fs_fs_type; do
 	grep -qE " [TtDdRr] ${fn}$" "$SYSMAP" || fail "missing symbol $fn in System.map"
@@ -75,8 +78,9 @@ done
 echo "==> Step 4: Verify AnyKernel3 zip contents"
 ZIP="$(ls -1t "$ROOT"/release/*.zip 2>/dev/null | head -n1 || true)"
 [[ -f "$ZIP" ]] || fail "no release/*.zip found"
+ZIP_LIST="$(unzip -l "$ZIP")"
 for f in Image.gz dtb dtbo.img anykernel.sh; do
-	unzip -l "$ZIP" | grep -qE "[[:space:]]${f}$" || fail "missing $f in $ZIP"
+	grep -qE "[[:space:]]${f}$" <<<"$ZIP_LIST" || fail "missing $f in $ZIP"
 done
 
 echo "PASS: M1a config, mutual-exclusion, symbols, and AnyKernel3 zip verified ($ZIP)"
