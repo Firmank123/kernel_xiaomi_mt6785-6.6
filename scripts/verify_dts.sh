@@ -62,6 +62,8 @@ for pattern in \
 	'adsp_common@10600000' \
 	'sleep@10006000' \
 	'mddriver \{' \
+	'hwrng \{' \
+	'arm,sec-rng' \
 	'eem_fsm@1100b000' \
 	'mtkfb \{' \
 	'odm \{' \
