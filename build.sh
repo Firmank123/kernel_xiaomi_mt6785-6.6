@@ -96,6 +96,7 @@ Usage: ${0##*/} [options]
   -t, --target T           build specific make targets (e.g. -t dtbs)
   -o, --object F           compile single object with MTK include paths
       --bootimg IMG        placeholder/helper for raw boot.img repack
+      --adb-insecure       set ro.adb.secure=0 in staged AnyKernel3 ramdisk (bring-up only)
   -h, --help               this message
 
 Environment overrides: DEFCONFIG OUT JOBS KERNEL_NAME CODENAME DEVICE_MODEL
@@ -111,6 +112,7 @@ EOF
 DO_CLEAN=0
 DEFCONFIG_ONLY=0
 DO_ZIP=1
+ADB_INSECURE="${ADB_INSECURE:-0}"
 BOOTIMG_IN=""
 TARGETS=()
 OBJECTS=()
@@ -124,6 +126,7 @@ while (($#)); do
 	-t | --target)    TARGETS+=("${2:?missing target}"); DO_ZIP=0; shift 2 ;;
 	-o | --object)    OBJECTS+=("${2:?missing object}"); DO_ZIP=0; shift 2 ;;
 	--bootimg)        BOOTIMG_IN="${2:?missing boot.img path}"; shift 2 ;;
+	--adb-insecure)   ADB_INSECURE=1; shift ;;
 	-h | --help)      usage; exit 0 ;;
 	*)                usage >&2; die "unknown option: $1" ;;
 	esac
@@ -197,7 +200,9 @@ package() {
 
 	local stamp zip stage
 	stamp="$(date +%Y%m%d-%H%M)"
-	ZIP_NAME="$KERNEL_NAME-$CODENAME-$(git -C "$SRC_DIR" rev-parse --short HEAD)-$stamp.zip"
+	local suffix=""
+	((ADB_INSECURE)) && suffix="-insecure_adb"
+	ZIP_NAME="$KERNEL_NAME-$CODENAME-$(git -C "$SRC_DIR" rev-parse --short HEAD)-$stamp$suffix.zip"
 	stage="$(mktemp -d)"
 	trap 'rm -rf "$stage"; trap - RETURN' RETURN
 
@@ -219,6 +224,16 @@ if [ -f "$AKHOME/dtb" ]; then\
   rm -f "$SPLITIMG/kernel_dtb";\
   cp -f "$AKHOME/dtb" "$SPLITIMG/dtb";\
 fi;' "$stage/anykernel.sh"
+	fi
+	if ((ADB_INSECURE)); then
+		grep -q '^write_boot;' "$stage/anykernel.sh" ||
+			die "cannot inject adb insecure patch: '^write_boot;' not found in $stage/anykernel.sh"
+		sed -i '/^write_boot;/i \
+for p in $(grep -rl "^ro\\.adb\\.secure=" "$RAMDISK" 2>/dev/null); do\
+  patch_prop "$p" ro.adb.secure 0;\
+done;\
+[ -f "$RAMDISK/prop.default" ] && patch_prop "$RAMDISK/prop.default" ro.adb.secure 0;\
+[ -f "$RAMDISK/system/etc/ramdisk/build.prop" ] && patch_prop "$RAMDISK/system/etc/ramdisk/build.prop" ro.adb.secure 0;' "$stage/anykernel.sh"
 	fi
 
 	mkdir -p "$SRC_DIR/$ZIP_DIR"
