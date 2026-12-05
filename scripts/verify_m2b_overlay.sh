@@ -191,6 +191,7 @@ for req_bin in \
 	"$VENDOR_DIR/lib64/hw/mapper.mediatek.so" \
 	"$VENDOR_DIR/lib64/vendor.mediatek.hardware.pq_aidl-V4-ndk.so" \
 	"$VENDOR_DIR/lib64/vendor.mediatek.hardware.mms-V1-ndk.so" \
+	"$VENDOR_DIR/lib64/android.hardware.graphics.composer3-V3-ndk.so" \
 	"$VENDOR_DIR/lib64/libdpfw_mt6768.so" \
 	"$VENDOR_DIR/lib64/libpqparam_hwc68.so"; do
 	[[ -f "$req_bin" ]] || fail "missing required payload ELF: $req_bin"
@@ -231,6 +232,7 @@ allowed_sys_libs = {
     "libhidlmemory.so", "libz.so",
     # Android 17 AIDL/HIDL framework stubs
     "android.hardware.common-V2-ndk.so",
+    "android.hardware.drm.common-V1-ndk.so",
     "android.hardware.graphics.common-V7-ndk.so",
     "android.hardware.graphics.allocator-V2-ndk.so",
     "android.hardware.graphics.composer3-V3-ndk.so",
