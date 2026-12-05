@@ -171,6 +171,8 @@ echo "==> Step 3: Verify payload staging, isolation rules, permissions, and SP-H
 [[ ! -e "$VENDOR_DIR/lib64/hw/hwcomposer.mt6768.so" ]] || fail "hwcomposer.mt6768.so must be renamed to hwcomposer.mt6785.so"
 
 for forbidden in \
+	"$VENDOR_DIR/lib64/egl/libGLES_mali.so" \
+	"$VENDOR_DIR/lib64/hw/vulkan.mali.so" \
 	"$VENDOR_DIR/lib64/libdpframework.so" \
 	"$VENDOR_DIR/lib64/mt6785/libdpframework.so" \
 	"$VENDOR_DIR/lib64/libpqparamparser.so" \
@@ -187,7 +189,6 @@ for req_bin in \
 	"$VENDOR_DIR/bin/hw/android.hardware.graphics.allocator@4.0-service-mediatek" \
 	"$VENDOR_DIR/lib64/hw/android.hardware.graphics.allocator-V2-mediatek.so" \
 	"$VENDOR_DIR/lib64/hw/mapper.mediatek.so" \
-	"$VENDOR_DIR/lib64/egl/libGLES_mali.so" \
 	"$VENDOR_DIR/lib64/vendor.mediatek.hardware.pq_aidl-V4-ndk.so" \
 	"$VENDOR_DIR/lib64/vendor.mediatek.hardware.mms-V1-ndk.so" \
 	"$VENDOR_DIR/lib64/libdpfw_mt6768.so" \
