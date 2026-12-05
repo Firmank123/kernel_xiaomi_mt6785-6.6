@@ -33,6 +33,7 @@ SANDBOX="$(mktemp -d /tmp/m2b-guard-test-XXXXXX)"
 trap 'rm -rf "$SANDBOX"' EXIT
 
 mkdir -p "$SANDBOX/bin" \
+	"$SANDBOX/udc/11201000.mtu3" \
 	"$SANDBOX/mod/system/vendor/bin/hw" \
 	"$SANDBOX/mod/system/vendor/lib64" \
 	"$SANDBOX/mod/system/vendor/etc" \
@@ -40,6 +41,7 @@ mkdir -p "$SANDBOX/bin" \
 	"$SANDBOX/vendor/lib64" \
 	"$SANDBOX/vendor/etc"
 export VENDOR_ROOT="$SANDBOX/vendor"
+export UDC_SYSFS="$SANDBOX/udc"
 cp "$MOD_DIR/post-fs-data.sh" "$MOD_DIR/service.sh" "$SANDBOX/mod/"
 chmod +x "$SANDBOX/mod/post-fs-data.sh" "$SANDBOX/mod/service.sh"
 
@@ -79,6 +81,11 @@ cat >"$SANDBOX/bin/resetprop" <<'EOF'
 echo "RESETPROP $*" >> "$TEST_LOG"
 exit 0
 EOF
+cat >"$SANDBOX/bin/setprop" <<'EOF'
+#!/bin/sh
+echo "SETPROP $*" >> "$TEST_LOG"
+exit 0
+EOF
 cat >"$SANDBOX/bin/sync" <<'EOF'
 #!/bin/sh
 exit 0
@@ -91,6 +98,7 @@ cat >"$SANDBOX/bin/getprop" <<'EOF'
 #!/bin/sh
 case "$1" in
 	sys.boot_completed) echo "${MOCK_BOOT_COMPLETED:-0}" ;;
+	sys.usb.controller) echo "${MOCK_USB_CONTROLLER:-usb0}" ;;
 	init.svc.*) echo "stopped" ;;
 	*) echo "" ;;
 esac
@@ -101,12 +109,13 @@ echo "${MOCK_UNAME:-4.19.325}"
 EOF
 chmod +x "$SANDBOX/bin/"*
 
-# Test A: 4.19.* must be 100% no-op (no mount, no counter, no disable)
+# Test A: 4.19.* must be 100% no-op (no mount, no counter, no disable, no last_boot.log)
 export TEST_LOG="$SANDBOX/419.log"
 : > "$TEST_LOG"
 MOCK_UNAME="4.19.325-perf" PATH="$SANDBOX/bin:$PATH" sh "$SANDBOX/mod/post-fs-data.sh"
 [[ ! -s "$TEST_LOG" ]] || fail "4.19.* boot triggered actions in post-fs-data.sh: $(cat "$TEST_LOG")"
 [[ ! -e "$SANDBOX/mod/disable" ]] || fail "4.19.* boot created disable file"
+[[ ! -e "$SANDBOX/mod/last_boot.log" ]] || fail "4.19.* boot created last_boot.log"
 
 # Test B: 6.6.* 1st and 2nd failed boots increment counter; 3rd attempt auto-creates disable and skips mount
 export TEST_LOG="$SANDBOX/66_1.log"
@@ -135,6 +144,27 @@ export TEST_LOG="$SANDBOX/66_after_reset.log"
 MOCK_UNAME="6.6.144-android15" PATH="$SANDBOX/bin:$PATH" sh "$SANDBOX/mod/post-fs-data.sh"
 grep -q '^MOUNT ' "$TEST_LOG" || fail "counter was not reset by service.sh"
 [[ ! -e "$SANDBOX/mod/disable" ]] || fail "module disabled after counter reset"
+
+# Test D: KSU-hoisted layout (vendor/ at module root, empty system/) on 6.6.*
+mv "$SANDBOX/mod/system/vendor" "$SANDBOX/mod/vendor"
+rmdir "$SANDBOX/mod/system"
+mkdir -p "$SANDBOX/mod/system"
+echo 0 > "$SANDBOX/mod/.boot_attempts"
+rm -f "$SANDBOX/mod/disable"
+export TEST_LOG="$SANDBOX/66_hoisted.log"
+: > "$TEST_LOG"
+MOCK_UNAME="6.6.144-android15" PATH="$SANDBOX/bin:$PATH" sh "$SANDBOX/mod/post-fs-data.sh"
+for sub in bin/hw lib64 etc; do
+	grep -q "MOUNT -t overlay overlay -o lowerdir=$SANDBOX/mod/vendor/$sub:$SANDBOX/vendor/$sub $SANDBOX/vendor/$sub" "$TEST_LOG" || \
+		fail "KSU-hoisted layout failed to mount $sub"
+done
+grep -q '^RESETPROP .*--delete ro\.bpf\.kver_override' "$TEST_LOG" || \
+	fail "post-fs-data.sh did not clear ro.bpf.kver_override on 6.6.*"
+grep -q '^RESETPROP -n vendor\.usb\.controller 11201000\.mtu3' "$TEST_LOG" || \
+	fail "post-fs-data.sh did not resetprop vendor.usb.controller to 11201000.mtu3"
+grep -q '^SETPROP vendor\.usb\.controller 11201000\.mtu3' "$TEST_LOG" || \
+	fail "post-fs-data.sh did not setprop vendor.usb.controller to 11201000.mtu3"
+[[ -s "$SANDBOX/mod/last_boot.log" ]] || fail "last_boot.log was not created on 6.6.* boot"
 
 echo "==> Step 3: Verify payload staging, isolation rules, permissions, and SP-HAL contexts"
 [[ -f "$VENDOR_DIR/lib64/hw/hwcomposer.mt6785.so" ]] || fail "missing hwcomposer.mt6785.so"
