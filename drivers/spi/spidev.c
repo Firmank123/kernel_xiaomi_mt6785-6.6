@@ -102,10 +102,10 @@ spidev_sync_unlocked(struct spi_device *spi, struct spi_message *message)
 }
 
 static inline ssize_t
-spidev_sync_write(struct spidev_data *spidev, size_t len)
+spidev_sync_write_buf(struct spidev_data *spidev, const void *tx_buf, size_t len)
 {
 	struct spi_transfer	t = {
-			.tx_buf		= spidev->tx_buffer,
+			.tx_buf		= tx_buf,
 			.len		= len,
 			.speed_hz	= spidev->speed_hz,
 		};
@@ -115,6 +115,12 @@ spidev_sync_write(struct spidev_data *spidev, size_t len)
 	spi_message_add_tail(&t, &m);
 
 	return spidev_sync_unlocked(spidev->spi, &m);
+}
+
+static inline ssize_t
+spidev_sync_write(struct spidev_data *spidev, size_t len)
+{
+	return spidev_sync_write_buf(spidev, spidev->tx_buffer, len);
 }
 
 static inline ssize_t
@@ -178,9 +184,11 @@ spidev_write(struct file *filp, const char __user *buf,
 	struct spidev_data	*spidev;
 	ssize_t			status = -ESHUTDOWN;
 	unsigned long		missing;
+	u8			*tx_buf = NULL;
+	bool			dyn_buf = false;
 
-	/* chipselect only toggles at start or end of operation */
-	if (count > bufsiz)
+	/* Allow larger contiguous buffers for SPI IR waveform writes */
+	if (count > 256 * 1024)
 		return -EMSGSIZE;
 
 	spidev = filp->private_data;
@@ -190,11 +198,25 @@ spidev_write(struct file *filp, const char __user *buf,
 	if (spidev->spi == NULL)
 		goto err_spi_removed;
 
-	missing = copy_from_user(spidev->tx_buffer, buf, count);
+	if (count > bufsiz) {
+		tx_buf = kmalloc(count, GFP_KERNEL);
+		if (!tx_buf) {
+			status = -ENOMEM;
+			goto err_spi_removed;
+		}
+		dyn_buf = true;
+	} else {
+		tx_buf = spidev->tx_buffer;
+	}
+
+	missing = copy_from_user(tx_buf, buf, count);
 	if (missing == 0)
-		status = spidev_sync_write(spidev, count);
+		status = spidev_sync_write_buf(spidev, tx_buf, count);
 	else
 		status = -EFAULT;
+
+	if (dyn_buf)
+		kfree(tx_buf);
 
 err_spi_removed:
 	mutex_unlock(&spidev->spi_lock);
@@ -719,6 +741,7 @@ static const struct of_device_id spidev_dt_ids[] = {
 	{ .compatible = "cisco,spi-petra", .data = &spidev_of_check },
 	{ .compatible = "dh,dhcom-board", .data = &spidev_of_check },
 	{ .compatible = "elgin,jg10309-01", .data = &spidev_of_check },
+	{ .compatible = "ir,ir_spi", .data = &spidev_of_check },
 	{ .compatible = "lineartechnology,ltc2488", .data = &spidev_of_check },
 	{ .compatible = "lwn,bk4", .data = &spidev_of_check },
 	{ .compatible = "menlo,m53cpld", .data = &spidev_of_check },
