@@ -1110,5 +1110,5 @@ CONFIG_MTK_CAMERA_MEM_SUPPORT=y
 CONFIG_MTK_JPEG=y
 
 # M3c-3: MT6785 MDP (deferred until HWC libdpfw_mt6768 is replaced to avoid /dev/mdp_sync BliterNode abort)
-# CONFIG_MTK_MDP is not set
-# CONFIG_MTK_MDP_MT6785 is not set
+CONFIG_MTK_MDP=y
+CONFIG_MTK_MDP_MT6785=y
