@@ -54,13 +54,13 @@ CODENAME="${CODENAME:-rosemary}"
 DEVICE_MODEL="${DEVICE_MODEL:-POCO M5s}"
 KERNEL_NAME="${KERNEL_NAME:-Frile66}"
 
-CLANG_DIR="${CLANG_DIR:-/home/chuck/kernel/clang-llvm/bin}"
-GCC64_DIR="${GCC64_DIR:-/home/chuck/kernel/gcc64/bin}"
-GCC32_DIR="${GCC32_DIR:-/home/chuck/kernel/gcc32/bin}"
+CLANG_DIR="${CLANG_DIR:-$SRC_DIR/clang-llvm/bin}"
+GCC64_DIR="${GCC64_DIR:-$SRC_DIR/gcc64/bin}"
+GCC32_DIR="${GCC32_DIR:-$SRC_DIR/gcc32/bin}"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 CROSS_COMPILE_ARM32="${CROSS_COMPILE_ARM32:-arm-linux-gnueabihf-}"
 
-AK3_DIR="${AK3_DIR:-/home/chuck/kernel/AnyKernel3}"
+AK3_DIR="${AK3_DIR:-$SRC_DIR/AnyKernel3}"
 ZIP_DIR="${ZIP_DIR:-release}"
 LOG="${LOG:-$OUT/build.log}"
 
