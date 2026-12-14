@@ -22,8 +22,10 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/input/lct_tp_grip_area.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
+#include <linux/input/xiaomi_touch.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
@@ -36,6 +38,12 @@
 #define FT3418_REG_CHIP_ID2		0x9f
 #define FT3418_REG_CHIP_ID		0xa3
 #define FT3418_REG_POWER_MODE		0xa5
+#define FT3418_REG_UP_THRESHOLD		0x81
+#define FT3418_REG_TOLERANCE		0x85
+#define FT3418_REG_ANGLE		0x8c
+#define FT3418_REG_EDGE_FILTER		0x8d
+#define FT3418_REG_PALM_ENABLE		0x9a
+#define FT3418_REG_PALM_STATUS		0x9b
 
 #define FT3418_CHIP_ID_HI		0x54
 #define FT3418_CHIP_ID_LO		0x52
@@ -64,7 +72,16 @@ struct ft3418_data {
 	struct touchscreen_properties prop;
 	/* ids reported down in the last frame, the vendor's data->touchs */
 	unsigned long tracked_ids;
+	bool suspended;
+	bool palm_enabled;
+	int screen_angle;
+	struct device *tp_dev;
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+	struct xiaomi_touch_interface xiaomi_if;
+#endif
 };
+
+static struct ft3418_data *g_ft3418;
 
 static int ft3418_reg_read(struct i2c_client *client, u8 reg, void *buf,
 			   size_t len)
@@ -282,8 +299,208 @@ static irqreturn_t ft3418_irq(int irq, void *data)
 
 	ft3418_report(ts, buf);
 
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+	if (ts->palm_enabled) {
+		u8 palm = 0;
+
+		if (!ft3418_reg_read(ts->client, FT3418_REG_PALM_STATUS, &palm, 1))
+			update_palm_sensor_value(palm == 0x01 ? 1 : 0);
+	}
+#endif
+
 	return IRQ_HANDLED;
 }
+
+static int ft3418_set_screen_angle(int angle)
+{
+	struct ft3418_data *ts = g_ft3418;
+	u8 val;
+	int ret;
+
+	if (!ts || ts->suspended)
+		return -EBUSY;
+
+	if (angle == 90)
+		val = 1;
+	else if (angle == 270)
+		val = 2;
+	else
+		val = 0;
+
+	ret = ft3418_reg_write(ts->client, FT3418_REG_ANGLE, val);
+	if (!ret)
+		ts->screen_angle = angle;
+	return ret;
+}
+
+static int ft3418_get_screen_angle(void)
+{
+	if (!g_ft3418)
+		return -ENODEV;
+	return g_ft3418->screen_angle;
+}
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+static int ft3418_palm_sensor_write(int on)
+{
+	struct ft3418_data *ts = g_ft3418;
+	u8 val = on ? 0x05 : 0x00;
+	int ret = 0;
+
+	if (!ts)
+		return -ENODEV;
+
+	ts->palm_enabled = !!on;
+	if (!ts->suspended)
+		ret = ft3418_reg_write(ts->client, FT3418_REG_PALM_ENABLE, val);
+	if (!on)
+		update_palm_sensor_value(0);
+	return ret;
+}
+
+static int ft3418_palm_sensor_read(void)
+{
+	struct ft3418_data *ts = g_ft3418;
+	u8 val = 0;
+
+	if (!ts || ts->suspended)
+		return 0;
+
+	if (ft3418_reg_read(ts->client, FT3418_REG_PALM_STATUS, &val, 1))
+		return 0;
+	return val == 0x01 ? 1 : 0;
+}
+
+static void ft3418_init_touchmode_data(struct xiaomi_touch_interface *iface)
+{
+	iface->touch_mode[Touch_Game_Mode][GET_MAX_VALUE] = 1;
+	iface->touch_mode[Touch_Game_Mode][GET_MIN_VALUE] = 0;
+	iface->touch_mode[Touch_Game_Mode][GET_DEF_VALUE] = 0;
+
+	iface->touch_mode[Touch_Active_MODE][GET_MAX_VALUE] = 1;
+	iface->touch_mode[Touch_Active_MODE][GET_MIN_VALUE] = 0;
+	iface->touch_mode[Touch_Active_MODE][GET_DEF_VALUE] = 0;
+
+	iface->touch_mode[Touch_UP_THRESHOLD][GET_MAX_VALUE] = 50;
+	iface->touch_mode[Touch_UP_THRESHOLD][GET_MIN_VALUE] = 35;
+
+	iface->touch_mode[Touch_Tolerance][GET_MAX_VALUE] = 255;
+	iface->touch_mode[Touch_Tolerance][GET_MIN_VALUE] = 64;
+
+	iface->touch_mode[Touch_Panel_Orientation][GET_MAX_VALUE] = 3;
+	iface->touch_mode[Touch_Panel_Orientation][GET_MIN_VALUE] = 0;
+
+	iface->touch_mode[Touch_Edge_Filter][GET_MAX_VALUE] = 4;
+	iface->touch_mode[Touch_Edge_Filter][GET_MIN_VALUE] = 0;
+	iface->touch_mode[Touch_Edge_Filter][GET_DEF_VALUE] = 4;
+}
+
+static int ft3418_set_cur_value(int mode, int value)
+{
+	struct ft3418_data *ts = g_ft3418;
+	u8 reg = 0, reg_val = 0;
+
+	if (!ts || mode < 0 || mode >= Touch_Mode_NUM)
+		return -EINVAL;
+
+	if (value > ts->xiaomi_if.touch_mode[mode][GET_MAX_VALUE])
+		value = ts->xiaomi_if.touch_mode[mode][GET_MAX_VALUE];
+	if (value < ts->xiaomi_if.touch_mode[mode][GET_MIN_VALUE])
+		value = ts->xiaomi_if.touch_mode[mode][GET_MIN_VALUE];
+
+	ts->xiaomi_if.touch_mode[mode][SET_CUR_VALUE] = value;
+	ts->xiaomi_if.touch_mode[mode][GET_CUR_VALUE] = value;
+
+	switch (mode) {
+	case Touch_UP_THRESHOLD:
+		reg = FT3418_REG_UP_THRESHOLD;
+		if (value <= 40)
+			reg_val = 0x28;
+		else if (value <= 45)
+			reg_val = 0x25;
+		else
+			reg_val = 0x23;
+		break;
+	case Touch_Tolerance:
+		reg = FT3418_REG_TOLERANCE;
+		if (value > 192)
+			reg_val = 0x40;
+		else if (value > 128)
+			reg_val = 0x60;
+		else if (value > 64)
+			reg_val = 0x70;
+		else
+			reg_val = 0x80;
+		break;
+	case Touch_Edge_Filter:
+		reg = FT3418_REG_EDGE_FILTER;
+		reg_val = (value == 4) ? 0x00 : (u8)(value + 1);
+		break;
+	case Touch_Panel_Orientation:
+		reg = FT3418_REG_ANGLE;
+		if (value == 1)
+			reg_val = 0x01;
+		else if (value == 3)
+			reg_val = 0x02;
+		else
+			reg_val = 0x00;
+		break;
+	default:
+		return 0;
+	}
+
+	if (ts->xiaomi_if.touch_mode[Touch_Game_Mode][SET_CUR_VALUE] && !ts->suspended)
+		return ft3418_reg_write(ts->client, reg, reg_val);
+
+	return 0;
+}
+
+static int ft3418_get_mode_value(int mode, int value_type)
+{
+	struct ft3418_data *ts = g_ft3418;
+
+	if (!ts || mode < 0 || mode >= Touch_Mode_NUM ||
+	    value_type < 0 || value_type >= VALUE_TYPE_SIZE)
+		return -EINVAL;
+
+	return ts->xiaomi_if.touch_mode[mode][value_type];
+}
+
+static int ft3418_get_mode_all(int mode, int *value)
+{
+	struct ft3418_data *ts = g_ft3418;
+
+	if (!ts || mode < 0 || mode >= Touch_Mode_NUM)
+		return -EINVAL;
+
+	value[0] = ts->xiaomi_if.touch_mode[mode][GET_CUR_VALUE];
+	value[1] = ts->xiaomi_if.touch_mode[mode][GET_DEF_VALUE];
+	value[2] = ts->xiaomi_if.touch_mode[mode][GET_MIN_VALUE];
+	value[3] = ts->xiaomi_if.touch_mode[mode][GET_MAX_VALUE];
+	return 0;
+}
+
+static int ft3418_reset_mode(int mode)
+{
+	struct ft3418_data *ts = g_ft3418;
+	int i;
+
+	if (!ts)
+		return -ENODEV;
+
+	if (mode > 0 && mode < Touch_Mode_NUM) {
+		return ft3418_set_cur_value(mode,
+				ts->xiaomi_if.touch_mode[mode][GET_DEF_VALUE]);
+	} else if (mode == 0) {
+		for (i = Touch_Mode_NUM - 1; i >= 0; i--)
+			ft3418_set_cur_value(i,
+				ts->xiaomi_if.touch_mode[i][GET_DEF_VALUE]);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+#endif
 
 static int ft3418_probe(struct i2c_client *client)
 {
@@ -384,6 +601,35 @@ static int ft3418_probe(struct i2c_client *client)
 	if (error)
 		goto err_regulators;
 
+	g_ft3418 = ts;
+
+	if (init_lct_tp_grip_area(ft3418_set_screen_angle, ft3418_get_screen_angle))
+		dev_warn(dev, "failed to init /proc/tp_grip_area\n");
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+	{
+		struct class *touch_class = get_xiaomi_touch_class();
+
+		if (touch_class) {
+			ts->tp_dev = device_create(touch_class, NULL, 0x38, ts, "tp_dev");
+			if (IS_ERR(ts->tp_dev)) {
+				dev_warn(dev, "failed to create tp_dev\n");
+				ts->tp_dev = NULL;
+			}
+		}
+
+		memset(&ts->xiaomi_if, 0, sizeof(ts->xiaomi_if));
+		ts->xiaomi_if.getModeValue = ft3418_get_mode_value;
+		ts->xiaomi_if.setModeValue = ft3418_set_cur_value;
+		ts->xiaomi_if.resetMode = ft3418_reset_mode;
+		ts->xiaomi_if.getModeAll = ft3418_get_mode_all;
+		ts->xiaomi_if.palm_sensor_read = ft3418_palm_sensor_read;
+		ts->xiaomi_if.palm_sensor_write = ft3418_palm_sensor_write;
+		ft3418_init_touchmode_data(&ts->xiaomi_if);
+		xiaomitouch_register_modedata(&ts->xiaomi_if);
+	}
+#endif
+
 	return 0;
 
 err_regulators:
@@ -399,6 +645,16 @@ static void ft3418_remove(struct i2c_client *client)
 {
 	struct ft3418_data *ts = i2c_get_clientdata(client);
 
+	uninit_lct_tp_grip_area();
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+	if (ts->tp_dev && get_xiaomi_touch_class()) {
+		device_destroy(get_xiaomi_touch_class(), 0x38);
+		ts->tp_dev = NULL;
+	}
+#endif
+	if (g_ft3418 == ts)
+		g_ft3418 = NULL;
+
 	disable_irq(client->irq);
 	if (ts->vdd)
 		regulator_disable(ts->vdd);
@@ -409,7 +665,9 @@ static void ft3418_remove(struct i2c_client *client)
 static int ft3418_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
+	struct ft3418_data *ts = i2c_get_clientdata(client);
 
+	ts->suspended = true;
 	disable_irq(client->irq);
 	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
 
@@ -425,6 +683,9 @@ static int ft3418_resume(struct device *dev)
 	ft3418_reset(ts);
 	if (ft3418_read_id(ts, &id_hi, &id_lo))
 		dev_err(dev, "not answering after resume\n");
+	ts->suspended = false;
+	if (ts->palm_enabled)
+		ft3418_reg_write(client, FT3418_REG_PALM_ENABLE, 0x05);
 	enable_irq(client->irq);
 
 	return 0;
