@@ -789,6 +789,7 @@ drivers-y += mediatek_modules/connectivity/wlan/adaptor/
 drivers-y += mediatek_modules/connectivity/wlan/core/gen4m/
 drivers-y += mediatek_modules/connectivity/bt/mt66xx/wmt/
 drivers-y += mediatek_modules/connectivity/gps/gps_stp/
+drivers-y += mediatek_modules/connectivity/fmradio/
 endif
 endif
 endif
