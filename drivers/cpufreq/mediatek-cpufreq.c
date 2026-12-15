@@ -59,6 +59,9 @@ struct mtk_cpu_dvfs_info {
 	bool ccifreq_bound;
 };
 
+DEFINE_MUTEX(mtk_cpufreq_shared_volt_lock);
+EXPORT_SYMBOL_GPL(mtk_cpufreq_shared_volt_lock);
+
 static struct platform_device *cpufreq_pdev;
 
 static LIST_HEAD(dvfs_info_list);
@@ -164,6 +167,7 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 	const struct mtk_cpufreq_platform_data *soc_data = info->soc_data;
 	int ret;
 
+	mutex_lock(&mtk_cpufreq_shared_volt_lock);
 	if (info->need_voltage_tracking)
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
 	else
@@ -171,6 +175,7 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 					    soc_data->proc_max_volt);
 	if (!ret)
 		info->pre_vproc = vproc;
+	mutex_unlock(&mtk_cpufreq_shared_volt_lock);
 
 	return ret;
 }
@@ -215,7 +220,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 
 	mutex_lock(&info->reg_lock);
 
-	if (unlikely(info->pre_vproc <= 0))
+	if (info->soc_data->ccifreq_supported || unlikely(info->pre_vproc <= 0))
 		pre_vproc = regulator_get_voltage(info->proc_reg);
 	else
 		pre_vproc = info->pre_vproc;

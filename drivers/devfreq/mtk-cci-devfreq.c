@@ -12,6 +12,15 @@
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 
+#if IS_REACHABLE(CONFIG_ARM_MEDIATEK_CPUFREQ)
+extern struct mutex mtk_cpufreq_shared_volt_lock;
+#define mtk_cci_volt_lock()	mutex_lock(&mtk_cpufreq_shared_volt_lock)
+#define mtk_cci_volt_unlock()	mutex_unlock(&mtk_cpufreq_shared_volt_lock)
+#else
+#define mtk_cci_volt_lock()	do {} while (0)
+#define mtk_cci_volt_unlock()	do {} while (0)
+#endif
+
 struct mtk_ccifreq_platform_data {
 	int min_volt_shift;
 	int max_volt_shift;
@@ -26,6 +35,7 @@ struct mtk_ccifreq_drv {
 	struct regulator *proc_reg;
 	struct regulator *sram_reg;
 	struct clk *cci_clk;
+	struct clk *cci_pll;
 	struct clk *inter_clk;
 	int inter_voltage;
 	unsigned long pre_freq;
@@ -36,7 +46,8 @@ struct mtk_ccifreq_drv {
 	int vtrack_max;
 };
 
-static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
+static int mtk_ccifreq_set_voltage_locked(struct mtk_ccifreq_drv *drv,
+					int new_voltage)
 {
 	const struct mtk_ccifreq_platform_data *soc_data = drv->soc_data;
 	struct device *dev = drv->dev;
@@ -122,6 +133,17 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 	return 0;
 }
 
+static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
+{
+	int ret;
+
+	mtk_cci_volt_lock();
+	ret = mtk_ccifreq_set_voltage_locked(drv, new_voltage);
+	mtk_cci_volt_unlock();
+
+	return ret;
+}
+
 static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 			      u32 flags)
 {
@@ -138,7 +160,6 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		return 0;
 
 	inter_voltage = drv->inter_voltage;
-	cci_pll = clk_get_parent(drv->cci_clk);
 
 	opp_rate = *freq;
 	opp = devfreq_recommended_opp(dev, &opp_rate, 1);
@@ -148,6 +169,18 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	mutex_lock(&drv->reg_lock);
+
+	cci_pll = drv->cci_pll;
+	if (!cci_pll || cci_pll == drv->inter_clk) {
+		cci_pll = clk_get_parent(drv->cci_clk);
+		if (IS_ERR_OR_NULL(cci_pll) || cci_pll == drv->inter_clk) {
+			dev_err(dev, "invalid cci pll clock\n");
+			dev_pm_opp_put(opp);
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		drv->cci_pll = cci_pll;
+	}
 
 	voltage = dev_pm_opp_get_voltage(opp);
 	dev_pm_opp_put(opp);
@@ -275,6 +308,12 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		ret = PTR_ERR(drv->inter_clk);
 		return dev_err_probe(dev, ret,
 				     "failed to get intermediate clk\n");
+	}
+
+	drv->cci_pll = clk_get_parent(drv->cci_clk);
+	if (IS_ERR_OR_NULL(drv->cci_pll) || drv->cci_pll == drv->inter_clk) {
+		dev_err(dev, "failed to get cci pll parent clk\n");
+		return -EINVAL;
 	}
 
 	drv->proc_reg = devm_regulator_get_optional(dev, "proc");
