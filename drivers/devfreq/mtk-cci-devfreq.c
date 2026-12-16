@@ -38,6 +38,7 @@ struct mtk_ccifreq_drv {
 	struct clk *cci_pll;
 	struct clk *inter_clk;
 	int inter_voltage;
+	int pre_volt;
 	unsigned long pre_freq;
 	/* Avoid race condition for regulators between notify and policy */
 	struct mutex reg_lock;
@@ -139,6 +140,8 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 
 	mtk_cci_volt_lock();
 	ret = mtk_ccifreq_set_voltage_locked(drv, new_voltage);
+	if (!ret)
+		drv->pre_volt = new_voltage;
 	mtk_cci_volt_unlock();
 
 	return ret;
@@ -151,7 +154,7 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	struct clk *cci_pll;
 	struct dev_pm_opp *opp;
 	unsigned long opp_rate;
-	int voltage, pre_voltage, inter_voltage, target_voltage, ret;
+	int voltage, old_voltage, pre_voltage, inter_voltage, target_voltage, ret;
 
 	if (!drv)
 		return -EINVAL;
@@ -185,16 +188,24 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	voltage = dev_pm_opp_get_voltage(opp);
 	dev_pm_opp_put(opp);
 
-	pre_voltage = regulator_get_voltage(drv->proc_reg);
-	if (pre_voltage < 0) {
-		dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
-		ret = pre_voltage;
-		goto out_unlock;
+	old_voltage = drv->pre_volt;
+	if (unlikely(old_voltage <= 0)) {
+		pre_voltage = regulator_get_voltage(drv->proc_reg);
+		if (pre_voltage < 0) {
+			dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
+			ret = pre_voltage;
+			goto out_unlock;
+		}
+	} else {
+		pre_voltage = old_voltage;
 	}
 
-	/* scale up: set voltage first then freq. */
+	/*
+	 * Scale up and register this consumer's own vote first whenever target
+	 * exceeds our previous vote so CPUfreq cannot drop shared vproc under us.
+	 */
 	target_voltage = max(inter_voltage, voltage);
-	if (pre_voltage <= target_voltage) {
+	if (old_voltage < target_voltage) {
 		ret = mtk_ccifreq_set_voltage(drv, target_voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale up voltage\n");
@@ -226,10 +237,10 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	/*
-	 * If the new voltage is lower than the intermediate voltage or the
-	 * original voltage, scale down to the new voltage.
+	 * If the new voltage is lower than our current consumer vote,
+	 * scale down to the new voltage.
 	 */
-	if (voltage < inter_voltage || voltage < pre_voltage) {
+	if (voltage < drv->pre_volt) {
 		ret = mtk_ccifreq_set_voltage(drv, voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale down voltage\n");

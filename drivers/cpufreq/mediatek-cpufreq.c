@@ -212,7 +212,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	struct device *cpu_dev = info->cpu_dev;
 	struct dev_pm_opp *opp;
 	long freq_hz, pre_freq_hz;
-	int vproc, pre_vproc, inter_vproc, target_vproc, ret;
+	int vproc, old_vproc, pre_vproc, inter_vproc, target_vproc, ret;
 
 	inter_vproc = info->intermediate_voltage;
 
@@ -220,15 +220,16 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 
 	mutex_lock(&info->reg_lock);
 
-	if (info->soc_data->ccifreq_supported || unlikely(info->pre_vproc <= 0))
+	old_vproc = info->pre_vproc;
+	if (unlikely(old_vproc <= 0)) {
 		pre_vproc = regulator_get_voltage(info->proc_reg);
-	else
-		pre_vproc = info->pre_vproc;
-
-	if (pre_vproc < 0) {
-		dev_err(cpu_dev, "invalid Vproc value: %d\n", pre_vproc);
-		ret = pre_vproc;
-		goto out;
+		if (pre_vproc < 0) {
+			dev_err(cpu_dev, "invalid Vproc value: %d\n", pre_vproc);
+			ret = pre_vproc;
+			goto out;
+		}
+	} else {
+		pre_vproc = old_vproc;
 	}
 
 	freq_hz = freq_table[index].frequency * 1000;
@@ -252,11 +253,12 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		vproc = max(vproc, info->vproc_on_boot);
 
 	/*
-	 * If the new voltage or the intermediate voltage is higher than the
-	 * current voltage, scale up voltage first.
+	 * If the new voltage or the intermediate voltage is higher than this
+	 * consumer's own previous vote, scale up and register our vote first so
+	 * a concurrent shared-regulator consumer (CCI) cannot drop vproc under us.
 	 */
 	target_vproc = max(inter_vproc, vproc);
-	if (pre_vproc <= target_vproc) {
+	if (old_vproc < target_vproc) {
 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
 		if (ret) {
 			dev_err(cpu_dev,
@@ -295,10 +297,10 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	}
 
 	/*
-	 * If the new voltage is lower than the intermediate voltage or the
-	 * original voltage, scale down to the new voltage.
+	 * If the new voltage is lower than our current consumer vote,
+	 * scale down to the new voltage.
 	 */
-	if (vproc < inter_vproc || vproc < pre_vproc) {
+	if (vproc < info->pre_vproc) {
 		ret = mtk_cpufreq_set_voltage(info, vproc);
 		if (ret) {
 			dev_err(cpu_dev,
