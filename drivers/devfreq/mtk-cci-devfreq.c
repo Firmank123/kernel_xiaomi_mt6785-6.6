@@ -61,6 +61,11 @@ static int mtk_ccifreq_set_voltage_locked(struct mtk_ccifreq_drv *drv,
 		return ret;
 	}
 
+	if (soc_data->sram_min_volt > soc_data->max_volt_shift)
+		new_voltage = max(new_voltage,
+				  soc_data->sram_min_volt -
+				  soc_data->max_volt_shift);
+
 	pre_voltage = regulator_get_voltage(drv->proc_reg);
 	if (pre_voltage < 0) {
 		dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
@@ -142,6 +147,8 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 	ret = mtk_ccifreq_set_voltage_locked(drv, new_voltage);
 	if (!ret)
 		drv->pre_volt = new_voltage;
+	else
+		drv->pre_volt = 0;
 	mtk_cci_volt_unlock();
 
 	return ret;

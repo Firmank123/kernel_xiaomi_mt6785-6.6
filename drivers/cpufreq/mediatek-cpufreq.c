@@ -87,6 +87,11 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
 	int pre_vproc, pre_vsram, new_vsram, vsram, vproc, ret;
 	int retry = info->vtrack_max;
 
+	if (soc_data->sram_min_volt > soc_data->max_volt_shift)
+		new_vproc = max(new_vproc,
+				soc_data->sram_min_volt -
+				soc_data->max_volt_shift);
+
 	pre_vproc = regulator_get_voltage(proc_reg);
 	if (pre_vproc < 0) {
 		dev_err(info->cpu_dev,
@@ -175,6 +180,8 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 					    soc_data->proc_max_volt);
 	if (!ret)
 		info->pre_vproc = vproc;
+	else
+		info->pre_vproc = 0;
 	mutex_unlock(&mtk_cpufreq_shared_volt_lock);
 
 	return ret;
