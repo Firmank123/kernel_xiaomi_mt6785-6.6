@@ -32,6 +32,7 @@
 #include <linux/of.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 /* Registers, all from the vendor's FTS_REG_* list */
 #define FT3418_FRAME_START		0x01	/* frame data starts here */
@@ -76,6 +77,7 @@ struct ft3418_data {
 	bool palm_enabled;
 	int screen_angle;
 	struct device *tp_dev;
+	struct work_struct resume_work;
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
 	struct xiaomi_touch_interface xiaomi_if;
 #endif
@@ -502,6 +504,8 @@ static int ft3418_reset_mode(int mode)
 }
 #endif
 
+static void ft3418_resume_work(struct work_struct *work);
+
 static int ft3418_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -585,6 +589,8 @@ static int ft3418_probe(struct i2c_client *client)
 		goto err_regulators;
 	}
 
+	INIT_WORK(&ts->resume_work, ft3418_resume_work);
+
 	irq_flags = irq_get_trigger_type(client->irq);
 	if (irq_flags == IRQF_TRIGGER_NONE)
 		irq_flags = IRQF_TRIGGER_FALLING;
@@ -655,17 +661,39 @@ static void ft3418_remove(struct i2c_client *client)
 	if (g_ft3418 == ts)
 		g_ft3418 = NULL;
 
-	disable_irq(client->irq);
+	cancel_work_sync(&ts->resume_work);
+	if (!ts->suspended)
+		disable_irq(client->irq);
 	if (ts->vdd)
 		regulator_disable(ts->vdd);
 	if (ts->iovdd)
 		regulator_disable(ts->iovdd);
 }
 
+static void ft3418_resume_work(struct work_struct *work)
+{
+	struct ft3418_data *ts = container_of(work, struct ft3418_data,
+					      resume_work);
+	struct i2c_client *client = ts->client;
+	u8 id_hi, id_lo;
+
+	ft3418_reset(ts);
+	if (ft3418_read_id(ts, &id_hi, &id_lo))
+		dev_err(&client->dev, "not answering after resume\n");
+	ts->suspended = false;
+	if (ts->palm_enabled)
+		ft3418_reg_write(client, FT3418_REG_PALM_ENABLE, 0x05);
+	enable_irq(client->irq);
+}
+
 static int ft3418_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct ft3418_data *ts = i2c_get_clientdata(client);
+
+	cancel_work_sync(&ts->resume_work);
+	if (ts->suspended)
+		return 0;
 
 	ts->suspended = true;
 	disable_irq(client->irq);
@@ -678,15 +706,9 @@ static int ft3418_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct ft3418_data *ts = i2c_get_clientdata(client);
-	u8 id_hi, id_lo;
 
-	ft3418_reset(ts);
-	if (ft3418_read_id(ts, &id_hi, &id_lo))
-		dev_err(dev, "not answering after resume\n");
-	ts->suspended = false;
-	if (ts->palm_enabled)
-		ft3418_reg_write(client, FT3418_REG_PALM_ENABLE, 0x05);
-	enable_irq(client->irq);
+	if (ts->suspended)
+		schedule_work(&ts->resume_work);
 
 	return 0;
 }
