@@ -59,6 +59,9 @@ struct mtk_cpu_dvfs_info {
 	bool ccifreq_bound;
 };
 
+DEFINE_MUTEX(mtk_cpufreq_shared_volt_lock);
+EXPORT_SYMBOL_GPL(mtk_cpufreq_shared_volt_lock);
+
 static struct platform_device *cpufreq_pdev;
 
 static LIST_HEAD(dvfs_info_list);
@@ -83,6 +86,11 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
 	struct regulator *sram_reg = info->sram_reg;
 	int pre_vproc, pre_vsram, new_vsram, vsram, vproc, ret;
 	int retry = info->vtrack_max;
+
+	if (soc_data->sram_min_volt > soc_data->max_volt_shift)
+		new_vproc = max(new_vproc,
+				soc_data->sram_min_volt -
+				soc_data->max_volt_shift);
 
 	pre_vproc = regulator_get_voltage(proc_reg);
 	if (pre_vproc < 0) {
@@ -164,6 +172,7 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 	const struct mtk_cpufreq_platform_data *soc_data = info->soc_data;
 	int ret;
 
+	mutex_lock(&mtk_cpufreq_shared_volt_lock);
 	if (info->need_voltage_tracking)
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
 	else
@@ -171,6 +180,9 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 					    soc_data->proc_max_volt);
 	if (!ret)
 		info->pre_vproc = vproc;
+	else
+		info->pre_vproc = 0;
+	mutex_unlock(&mtk_cpufreq_shared_volt_lock);
 
 	return ret;
 }
@@ -207,7 +219,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	struct device *cpu_dev = info->cpu_dev;
 	struct dev_pm_opp *opp;
 	long freq_hz, pre_freq_hz;
-	int vproc, pre_vproc, inter_vproc, target_vproc, ret;
+	int vproc, old_vproc, pre_vproc, inter_vproc, target_vproc, ret;
 
 	inter_vproc = info->intermediate_voltage;
 
@@ -215,15 +227,16 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 
 	mutex_lock(&info->reg_lock);
 
-	if (unlikely(info->pre_vproc <= 0))
+	old_vproc = info->pre_vproc;
+	if (unlikely(old_vproc <= 0)) {
 		pre_vproc = regulator_get_voltage(info->proc_reg);
-	else
-		pre_vproc = info->pre_vproc;
-
-	if (pre_vproc < 0) {
-		dev_err(cpu_dev, "invalid Vproc value: %d\n", pre_vproc);
-		ret = pre_vproc;
-		goto out;
+		if (pre_vproc < 0) {
+			dev_err(cpu_dev, "invalid Vproc value: %d\n", pre_vproc);
+			ret = pre_vproc;
+			goto out;
+		}
+	} else {
+		pre_vproc = old_vproc;
 	}
 
 	freq_hz = freq_table[index].frequency * 1000;
@@ -247,11 +260,12 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		vproc = max(vproc, info->vproc_on_boot);
 
 	/*
-	 * If the new voltage or the intermediate voltage is higher than the
-	 * current voltage, scale up voltage first.
+	 * If the new voltage or the intermediate voltage is higher than this
+	 * consumer's own previous vote, scale up and register our vote first so
+	 * a concurrent shared-regulator consumer (CCI) cannot drop vproc under us.
 	 */
 	target_vproc = max(inter_vproc, vproc);
-	if (pre_vproc <= target_vproc) {
+	if (old_vproc < target_vproc) {
 		ret = mtk_cpufreq_set_voltage(info, target_vproc);
 		if (ret) {
 			dev_err(cpu_dev,
@@ -290,10 +304,10 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	}
 
 	/*
-	 * If the new voltage is lower than the intermediate voltage or the
-	 * original voltage, scale down to the new voltage.
+	 * If the new voltage is lower than our current consumer vote,
+	 * scale down to the new voltage.
 	 */
-	if (vproc < inter_vproc || vproc < pre_vproc) {
+	if (vproc < info->pre_vproc) {
 		ret = mtk_cpufreq_set_voltage(info, vproc);
 		if (ret) {
 			dev_err(cpu_dev,
@@ -716,6 +730,15 @@ static const struct mtk_cpufreq_platform_data mt8183_platform_data = {
 	.ccifreq_supported = true,
 };
 
+static const struct mtk_cpufreq_platform_data mt6785_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 225000,
+	.proc_max_volt = 1118750,
+	.sram_min_volt = 850000,
+	.sram_max_volt = 1118750,
+	.ccifreq_supported = true,
+};
+
 static const struct mtk_cpufreq_platform_data mt8186_platform_data = {
 	.min_volt_shift = 100000,
 	.max_volt_shift = 250000,
@@ -738,6 +761,7 @@ static const struct mtk_cpufreq_platform_data mt8516_platform_data = {
 static const struct of_device_id mtk_cpufreq_machines[] __initconst = {
 	{ .compatible = "mediatek,mt2701", .data = &mt2701_platform_data },
 	{ .compatible = "mediatek,mt2712", .data = &mt2701_platform_data },
+	{ .compatible = "mediatek,mt6785", .data = &mt6785_platform_data },
 	{ .compatible = "mediatek,mt7622", .data = &mt7622_platform_data },
 	{ .compatible = "mediatek,mt7623", .data = &mt7623_platform_data },
 	{ .compatible = "mediatek,mt8167", .data = &mt8516_platform_data },
