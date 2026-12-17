@@ -12,6 +12,15 @@
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 
+#if IS_REACHABLE(CONFIG_ARM_MEDIATEK_CPUFREQ)
+extern struct mutex mtk_cpufreq_shared_volt_lock;
+#define mtk_cci_volt_lock()	mutex_lock(&mtk_cpufreq_shared_volt_lock)
+#define mtk_cci_volt_unlock()	mutex_unlock(&mtk_cpufreq_shared_volt_lock)
+#else
+#define mtk_cci_volt_lock()	do {} while (0)
+#define mtk_cci_volt_unlock()	do {} while (0)
+#endif
+
 struct mtk_ccifreq_platform_data {
 	int min_volt_shift;
 	int max_volt_shift;
@@ -26,8 +35,10 @@ struct mtk_ccifreq_drv {
 	struct regulator *proc_reg;
 	struct regulator *sram_reg;
 	struct clk *cci_clk;
+	struct clk *cci_pll;
 	struct clk *inter_clk;
 	int inter_voltage;
+	int pre_volt;
 	unsigned long pre_freq;
 	/* Avoid race condition for regulators between notify and policy */
 	struct mutex reg_lock;
@@ -36,7 +47,8 @@ struct mtk_ccifreq_drv {
 	int vtrack_max;
 };
 
-static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
+static int mtk_ccifreq_set_voltage_locked(struct mtk_ccifreq_drv *drv,
+					int new_voltage)
 {
 	const struct mtk_ccifreq_platform_data *soc_data = drv->soc_data;
 	struct device *dev = drv->dev;
@@ -48,6 +60,11 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 					    drv->soc_data->proc_max_volt);
 		return ret;
 	}
+
+	if (soc_data->sram_min_volt > soc_data->max_volt_shift)
+		new_voltage = max(new_voltage,
+				  soc_data->sram_min_volt -
+				  soc_data->max_volt_shift);
 
 	pre_voltage = regulator_get_voltage(drv->proc_reg);
 	if (pre_voltage < 0) {
@@ -122,6 +139,21 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 	return 0;
 }
 
+static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
+{
+	int ret;
+
+	mtk_cci_volt_lock();
+	ret = mtk_ccifreq_set_voltage_locked(drv, new_voltage);
+	if (!ret)
+		drv->pre_volt = new_voltage;
+	else
+		drv->pre_volt = 0;
+	mtk_cci_volt_unlock();
+
+	return ret;
+}
+
 static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 			      u32 flags)
 {
@@ -129,7 +161,7 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	struct clk *cci_pll;
 	struct dev_pm_opp *opp;
 	unsigned long opp_rate;
-	int voltage, pre_voltage, inter_voltage, target_voltage, ret;
+	int voltage, old_voltage, pre_voltage, inter_voltage, target_voltage, ret;
 
 	if (!drv)
 		return -EINVAL;
@@ -138,7 +170,6 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		return 0;
 
 	inter_voltage = drv->inter_voltage;
-	cci_pll = clk_get_parent(drv->cci_clk);
 
 	opp_rate = *freq;
 	opp = devfreq_recommended_opp(dev, &opp_rate, 1);
@@ -149,19 +180,39 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 
 	mutex_lock(&drv->reg_lock);
 
+	cci_pll = drv->cci_pll;
+	if (!cci_pll || cci_pll == drv->inter_clk) {
+		cci_pll = clk_get_parent(drv->cci_clk);
+		if (IS_ERR_OR_NULL(cci_pll) || cci_pll == drv->inter_clk) {
+			dev_err(dev, "invalid cci pll clock\n");
+			dev_pm_opp_put(opp);
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		drv->cci_pll = cci_pll;
+	}
+
 	voltage = dev_pm_opp_get_voltage(opp);
 	dev_pm_opp_put(opp);
 
-	pre_voltage = regulator_get_voltage(drv->proc_reg);
-	if (pre_voltage < 0) {
-		dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
-		ret = pre_voltage;
-		goto out_unlock;
+	old_voltage = drv->pre_volt;
+	if (unlikely(old_voltage <= 0)) {
+		pre_voltage = regulator_get_voltage(drv->proc_reg);
+		if (pre_voltage < 0) {
+			dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
+			ret = pre_voltage;
+			goto out_unlock;
+		}
+	} else {
+		pre_voltage = old_voltage;
 	}
 
-	/* scale up: set voltage first then freq. */
+	/*
+	 * Scale up and register this consumer's own vote first whenever target
+	 * exceeds our previous vote so CPUfreq cannot drop shared vproc under us.
+	 */
 	target_voltage = max(inter_voltage, voltage);
-	if (pre_voltage <= target_voltage) {
+	if (old_voltage < target_voltage) {
 		ret = mtk_ccifreq_set_voltage(drv, target_voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale up voltage\n");
@@ -193,10 +244,10 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	/*
-	 * If the new voltage is lower than the intermediate voltage or the
-	 * original voltage, scale down to the new voltage.
+	 * If the new voltage is lower than our current consumer vote,
+	 * scale down to the new voltage.
 	 */
-	if (voltage < inter_voltage || voltage < pre_voltage) {
+	if (voltage < drv->pre_volt) {
 		ret = mtk_ccifreq_set_voltage(drv, voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale down voltage\n");
@@ -275,6 +326,12 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		ret = PTR_ERR(drv->inter_clk);
 		return dev_err_probe(dev, ret,
 				     "failed to get intermediate clk\n");
+	}
+
+	drv->cci_pll = clk_get_parent(drv->cci_clk);
+	if (IS_ERR_OR_NULL(drv->cci_pll) || drv->cci_pll == drv->inter_clk) {
+		dev_err(dev, "failed to get cci pll parent clk\n");
+		return -EINVAL;
 	}
 
 	drv->proc_reg = devm_regulator_get_optional(dev, "proc");
@@ -415,6 +472,14 @@ static const struct mtk_ccifreq_platform_data mt8183_platform_data = {
 	.proc_max_volt = 1150000,
 };
 
+static const struct mtk_ccifreq_platform_data mt6785_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 225000,
+	.proc_max_volt = 1118750,
+	.sram_min_volt = 850000,
+	.sram_max_volt = 1118750,
+};
+
 static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
 	.min_volt_shift = 100000,
 	.max_volt_shift = 250000,
@@ -425,6 +490,7 @@ static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
 
 static const struct of_device_id mtk_ccifreq_machines[] = {
 	{ .compatible = "mediatek,mt8183-cci", .data = &mt8183_platform_data },
+	{ .compatible = "mediatek,mt6785-cci", .data = &mt6785_platform_data },
 	{ .compatible = "mediatek,mt8186-cci", .data = &mt8186_platform_data },
 	{ },
 };
