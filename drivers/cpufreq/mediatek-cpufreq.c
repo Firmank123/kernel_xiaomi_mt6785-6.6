@@ -610,6 +610,15 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 	policy->driver_data = info;
 	policy->clk = info->cpu_clk;
 
+	policy->cpuinfo.transition_latency =
+		dev_pm_opp_get_max_transition_latency(info->cpu_dev);
+	if (!policy->cpuinfo.transition_latency ||
+	    policy->cpuinfo.transition_latency == CPUFREQ_ETERNAL)
+		policy->cpuinfo.transition_latency = 1000000;
+	if (!policy->transition_delay_us)
+		policy->transition_delay_us =
+			cpumask_weight(&info->cpus) > 2 ? 2000 : 1000;
+
 	return 0;
 }
 
