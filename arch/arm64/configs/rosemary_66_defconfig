@@ -808,7 +808,7 @@ CONFIG_DEVICE_MODULES_MTK_PMIC_WRAP=y
 CONFIG_ARM_PSCI_FW=y
 CONFIG_GENERIC_PHY=y
 CONFIG_SERIAL_8250_MT6577=y
-CONFIG_CMDLINE="androidboot.selinux=permissive"
+CONFIG_CMDLINE=""
 CONFIG_CMDLINE_EXTEND=y
 
 # Disable upstream MTK drivers that conflict with kernel_device_modules-6.6
