@@ -69,7 +69,7 @@ DEVICE_MODULES_REL_DIR="${DEVICE_MODULES_REL_DIR:-kernel_device_modules-6.6}"
 MTK_DTSTREE="${MTK_DTSTREE:-$DEVICE_MODULES_REL_DIR/arch/$ARCH/boot/dts}"
 
 export TZ="${TZ:-Asia/Jakarta}"
-export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-$(date -u)}"
+#export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-$(date)}"
 [[ -n "${KBUILD_BUILD_USER:-}"  ]] && export KBUILD_BUILD_USER
 [[ -n "${KBUILD_BUILD_HOST:-}"  ]] && export KBUILD_BUILD_HOST
 
@@ -135,8 +135,8 @@ done
 setup_toolchain() {
 	local clang="$CLANG_DIR/clang"
 	[[ -x $clang ]] || die "missing clang: $clang"
-	[[ -x "$GCC64_DIR/${CROSS_COMPILE}gcc" ]] || die "missing gcc64 in $GCC64_DIR"
-	[[ -x "$GCC32_DIR/${CROSS_COMPILE_ARM32}gcc" ]] || die "missing gcc32 in $GCC32_DIR"
+#	[[ -x "$GCC64_DIR/${CROSS_COMPILE}gcc" ]] || die "missing gcc64 in $GCC64_DIR"
+#	[[ -x "$GCC32_DIR/${CROSS_COMPILE_ARM32}gcc" ]] || die "missing gcc32 in $GCC32_DIR"
 
 	export PATH="$CLANG_DIR:$GCC64_DIR:$GCC32_DIR:$PATH"
 	CC_VERSION="$("$clang" --version | head -1)"
