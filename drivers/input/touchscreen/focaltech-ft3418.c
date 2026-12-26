@@ -29,10 +29,18 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
+
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+#include "../../../kernel_device_modules-6.6/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_notify.h"
+#endif
 
 /* Registers, all from the vendor's FTS_REG_* list */
 #define FT3418_FRAME_START		0x01	/* frame data starts here */
@@ -41,10 +49,16 @@
 #define FT3418_REG_POWER_MODE		0xa5
 #define FT3418_REG_UP_THRESHOLD		0x81
 #define FT3418_REG_TOLERANCE		0x85
+#define FT3418_REG_CHARGER_MODE_EN	0x8b
 #define FT3418_REG_ANGLE		0x8c
 #define FT3418_REG_EDGE_FILTER		0x8d
+#define FT3418_REG_FLOW_WORK_CNT	0x91
 #define FT3418_REG_PALM_ENABLE		0x9a
 #define FT3418_REG_PALM_STATUS		0x9b
+
+#define FT3418_PRC_WAIT_MS		200
+#define FT3418_ESD_CHECK_MS		1000
+#define FT3418_ESD_HOLD_MAX		5
 
 #define FT3418_CHIP_ID_HI		0x54
 #define FT3418_CHIP_ID_LO		0x52
@@ -73,11 +87,24 @@ struct ft3418_data {
 	struct touchscreen_properties prop;
 	/* ids reported down in the last frame, the vendor's data->touchs */
 	unsigned long tracked_ids;
+	struct mutex report_mutex;
+	struct mutex state_mutex;
 	bool suspended;
+	bool charger_mode;
 	bool palm_enabled;
 	int screen_angle;
+	u8 esd_flow_cnt_last;
+	u8 esd_flow_hold_cnt;
+	atomic_t in_irq;
 	struct device *tp_dev;
 	struct work_struct resume_work;
+	struct work_struct charger_work;
+	struct delayed_work prc_work;
+	struct delayed_work esd_work;
+	struct notifier_block psy_nb;
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+	struct notifier_block disp_nb;
+#endif
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
 	struct xiaomi_touch_interface xiaomi_if;
 #endif
@@ -176,12 +203,51 @@ static int ft3418_read_id(struct ft3418_data *ts, u8 *id_hi, u8 *id_lo)
 	return -ENODEV;
 }
 
+static void ft3418_release_all_points(struct ft3418_data *ts)
+{
+	struct input_dev *input = ts->input;
+	unsigned int i;
+
+	mutex_lock(&ts->report_mutex);
+	if (!ts->tracked_ids) {
+		mutex_unlock(&ts->report_mutex);
+		return;
+	}
+
+	for (i = 0; i < FT3418_MAX_POINTS; i++) {
+		if (BIT(i) & ts->tracked_ids) {
+			input_mt_slot(input, i);
+			input_mt_report_slot_inactive(input);
+		}
+	}
+	ts->tracked_ids = 0;
+
+	input_report_key(input, BTN_TOUCH, 0);
+	input_mt_sync_frame(input);
+	input_sync(input);
+	mutex_unlock(&ts->report_mutex);
+}
+
+static void ft3418_prc_work(struct work_struct *work)
+{
+	struct ft3418_data *ts = container_of(to_delayed_work(work),
+					      struct ft3418_data, prc_work);
+
+	if (ts->tracked_ids) {
+		dev_dbg(&ts->client->dev,
+			"point report timeout, releasing stuck touches\n");
+		ft3418_release_all_points(ts);
+	}
+}
+
 static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 {
 	struct input_dev *input = ts->input;
 	unsigned int point_num = FT3418_POINT_NUM(buf);
 	unsigned long touchs = 0;
 	unsigned int i;
+
+	mutex_lock(&ts->report_mutex);
 
 	/*
 	 * The incell parts answer point_num 0x0f with an 0xff payload when the IC
@@ -284,6 +350,13 @@ static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 
 	input_mt_sync_frame(input);
 	input_sync(input);
+	mutex_unlock(&ts->report_mutex);
+
+	if (touchs)
+		mod_delayed_work(system_wq, &ts->prc_work,
+				 msecs_to_jiffies(FT3418_PRC_WAIT_MS));
+	else
+		cancel_delayed_work(&ts->prc_work);
 }
 
 static irqreturn_t ft3418_irq(int irq, void *data)
@@ -292,10 +365,13 @@ static irqreturn_t ft3418_irq(int irq, void *data)
 	u8 buf[FT3418_FRAME_LEN];
 	int ret;
 
+	atomic_inc(&ts->in_irq);
+
 	ret = ft3418_read_frame(ts->client, buf);
 	if (ret) {
 		dev_dbg_ratelimited(&ts->client->dev, "frame read failed: %d\n",
 				    ret);
+		atomic_dec(&ts->in_irq);
 		return IRQ_HANDLED;
 	}
 
@@ -310,6 +386,7 @@ static irqreturn_t ft3418_irq(int irq, void *data)
 	}
 #endif
 
+	atomic_dec(&ts->in_irq);
 	return IRQ_HANDLED;
 }
 
@@ -505,6 +582,171 @@ static int ft3418_reset_mode(int mode)
 #endif
 
 static void ft3418_resume_work(struct work_struct *work);
+static void ft3418_charger_work(struct work_struct *work);
+static void ft3418_esd_work(struct work_struct *work);
+static int ft3418_psy_notifier(struct notifier_block *nb,
+			       unsigned long event, void *ptr);
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+static int ft3418_disp_notifier(struct notifier_block *nb,
+				unsigned long event, void *data);
+#endif
+
+static bool ft3418_psy_is_online(const char *name)
+{
+	struct power_supply *psy;
+	union power_supply_propval val = { 0 };
+	int ret;
+
+	psy = power_supply_get_by_name(name);
+	if (!psy)
+		return false;
+
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	power_supply_put(psy);
+
+	return !ret && val.intval > 0;
+}
+
+static bool ft3418_is_charger_online(void)
+{
+	return ft3418_psy_is_online("primary_chg") ||
+	       ft3418_psy_is_online("mtk-master-charger") ||
+	       ft3418_psy_is_online("usb");
+}
+
+static void ft3418_restore_state(struct ft3418_data *ts)
+{
+	struct i2c_client *client = ts->client;
+	int ret;
+
+	ret = ft3418_reg_write(client, FT3418_REG_CHARGER_MODE_EN,
+			       ts->charger_mode ? 0x01 : 0x00);
+	if (ret)
+		dev_warn(&client->dev, "failed to restore charger mode %d: %d\n",
+			 ts->charger_mode, ret);
+
+	if (ts->palm_enabled)
+		ft3418_reg_write(client, FT3418_REG_PALM_ENABLE, 0x05);
+
+	if (ts->screen_angle) {
+		u8 val = ts->screen_angle == 90 ? 1 :
+			 (ts->screen_angle == 270 ? 2 : 0);
+		ft3418_reg_write(client, FT3418_REG_ANGLE, val);
+	}
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
+	if (ts->xiaomi_if.touch_mode[Touch_Game_Mode][SET_CUR_VALUE]) {
+		ft3418_set_cur_value(Touch_UP_THRESHOLD,
+				     ts->xiaomi_if.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE]);
+		ft3418_set_cur_value(Touch_Tolerance,
+				     ts->xiaomi_if.touch_mode[Touch_Tolerance][SET_CUR_VALUE]);
+		ft3418_set_cur_value(Touch_Edge_Filter,
+				     ts->xiaomi_if.touch_mode[Touch_Edge_Filter][SET_CUR_VALUE]);
+		ft3418_set_cur_value(Touch_Panel_Orientation,
+				     ts->xiaomi_if.touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE]);
+	}
+#endif
+}
+
+static void ft3418_charger_work(struct work_struct *work)
+{
+	struct ft3418_data *ts = container_of(work, struct ft3418_data,
+					      charger_work);
+	bool online = ft3418_is_charger_online();
+	int ret;
+
+	mutex_lock(&ts->state_mutex);
+	if (online != ts->charger_mode) {
+		ts->charger_mode = online;
+		if (!ts->suspended) {
+			ret = ft3418_reg_write(ts->client,
+					       FT3418_REG_CHARGER_MODE_EN,
+					       online ? 0x01 : 0x00);
+			if (ret)
+				dev_warn(&ts->client->dev,
+					 "failed to set charger mode %d: %d\n",
+					 online, ret);
+			else
+				dev_info(&ts->client->dev,
+					 "charger mode %s\n",
+					 online ? "enabled" : "disabled");
+		}
+	}
+	mutex_unlock(&ts->state_mutex);
+}
+
+static int ft3418_psy_notifier(struct notifier_block *nb,
+			       unsigned long event, void *ptr)
+{
+	struct ft3418_data *ts = container_of(nb, struct ft3418_data, psy_nb);
+	struct power_supply *psy = ptr;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
+		return NOTIFY_DONE;
+
+	if (!strcmp(psy->desc->name, "primary_chg") ||
+	    !strcmp(psy->desc->name, "mtk-master-charger") ||
+	    !strcmp(psy->desc->name, "usb"))
+		schedule_work(&ts->charger_work);
+
+	return NOTIFY_OK;
+}
+
+static void ft3418_esd_work(struct work_struct *work)
+{
+	struct ft3418_data *ts = container_of(to_delayed_work(work),
+					      struct ft3418_data, esd_work);
+	struct i2c_client *client = ts->client;
+	u8 chip_id = 0, flow_cnt = 0;
+	bool need_reset = false;
+	int ret;
+
+	mutex_lock(&ts->state_mutex);
+	if (ts->suspended) {
+		mutex_unlock(&ts->state_mutex);
+		return;
+	}
+
+	if (!atomic_read(&ts->in_irq) && !ts->tracked_ids) {
+		ret = ft3418_reg_read(client, FT3418_REG_CHIP_ID, &chip_id, 1);
+		if (ret || chip_id != FT3418_CHIP_ID_HI) {
+			dev_warn(&client->dev,
+				 "ESD: bad chip id 0x%02x (ret=%d), resetting\n",
+				 chip_id, ret);
+			need_reset = true;
+		} else {
+			ret = ft3418_reg_read(client, FT3418_REG_FLOW_WORK_CNT,
+					      &flow_cnt, 1);
+			if (!ret) {
+				if (flow_cnt == ts->esd_flow_cnt_last) {
+					if (++ts->esd_flow_hold_cnt >= FT3418_ESD_HOLD_MAX) {
+						dev_warn(&client->dev,
+							 "ESD: flow counter stuck at 0x%02x, resetting\n",
+							 flow_cnt);
+						need_reset = true;
+					}
+				} else {
+					ts->esd_flow_hold_cnt = 0;
+				}
+				ts->esd_flow_cnt_last = flow_cnt;
+			}
+		}
+
+		if (need_reset) {
+			ts->esd_flow_hold_cnt = 0;
+			disable_irq(client->irq);
+			ft3418_reset(ts);
+			ft3418_restore_state(ts);
+			ft3418_release_all_points(ts);
+			enable_irq(client->irq);
+		}
+	}
+
+	if (!ts->suspended)
+		schedule_delayed_work(&ts->esd_work,
+				      msecs_to_jiffies(FT3418_ESD_CHECK_MS));
+	mutex_unlock(&ts->state_mutex);
+}
 
 static int ft3418_probe(struct i2c_client *client)
 {
@@ -589,7 +831,13 @@ static int ft3418_probe(struct i2c_client *client)
 		goto err_regulators;
 	}
 
+	mutex_init(&ts->report_mutex);
+	mutex_init(&ts->state_mutex);
+	atomic_set(&ts->in_irq, 0);
 	INIT_WORK(&ts->resume_work, ft3418_resume_work);
+	INIT_WORK(&ts->charger_work, ft3418_charger_work);
+	INIT_DELAYED_WORK(&ts->prc_work, ft3418_prc_work);
+	INIT_DELAYED_WORK(&ts->esd_work, ft3418_esd_work);
 
 	irq_flags = irq_get_trigger_type(client->irq);
 	if (irq_flags == IRQF_TRIGGER_NONE)
@@ -636,6 +884,27 @@ static int ft3418_probe(struct i2c_client *client)
 	}
 #endif
 
+	ts->psy_nb.notifier_call = ft3418_psy_notifier;
+	error = power_supply_reg_notifier(&ts->psy_nb);
+	if (error) {
+		dev_warn(dev, "failed to register power_supply notifier: %d\n", error);
+		ts->psy_nb.notifier_call = NULL;
+	} else {
+		schedule_work(&ts->charger_work);
+	}
+
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+	ts->disp_nb.notifier_call = ft3418_disp_notifier;
+	error = mtk_disp_notifier_register("ft3418_ts", &ts->disp_nb);
+	if (error) {
+		dev_warn(dev, "failed to register mtk_disp notifier: %d\n", error);
+		ts->disp_nb.notifier_call = NULL;
+	}
+#endif
+
+	schedule_delayed_work(&ts->esd_work,
+			      msecs_to_jiffies(FT3418_ESD_CHECK_MS));
+
 	return 0;
 
 err_regulators:
@@ -650,6 +919,17 @@ err_iovdd:
 static void ft3418_remove(struct i2c_client *client)
 {
 	struct ft3418_data *ts = i2c_get_clientdata(client);
+
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+	if (ts->disp_nb.notifier_call)
+		mtk_disp_notifier_unregister(&ts->disp_nb);
+#endif
+	if (ts->psy_nb.notifier_call)
+		power_supply_unreg_notifier(&ts->psy_nb);
+
+	cancel_delayed_work_sync(&ts->esd_work);
+	cancel_delayed_work_sync(&ts->prc_work);
+	cancel_work_sync(&ts->charger_work);
 
 	uninit_lct_tp_grip_area();
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
@@ -677,29 +957,82 @@ static void ft3418_resume_work(struct work_struct *work)
 	struct i2c_client *client = ts->client;
 	u8 id_hi, id_lo;
 
+	mutex_lock(&ts->state_mutex);
+	if (!ts->suspended) {
+		mutex_unlock(&ts->state_mutex);
+		return;
+	}
+
 	ft3418_reset(ts);
 	if (ft3418_read_id(ts, &id_hi, &id_lo))
 		dev_err(&client->dev, "not answering after resume\n");
 	ts->suspended = false;
-	if (ts->palm_enabled)
-		ft3418_reg_write(client, FT3418_REG_PALM_ENABLE, 0x05);
+	ts->esd_flow_hold_cnt = 0;
+	ts->charger_mode = ft3418_is_charger_online();
+	ft3418_restore_state(ts);
 	enable_irq(client->irq);
+	schedule_delayed_work(&ts->esd_work,
+			      msecs_to_jiffies(FT3418_ESD_CHECK_MS));
+	mutex_unlock(&ts->state_mutex);
 }
 
+static int ft3418_do_suspend(struct ft3418_data *ts)
+{
+	struct i2c_client *client = ts->client;
+
+	cancel_work_sync(&ts->resume_work);
+	cancel_delayed_work_sync(&ts->esd_work);
+	cancel_delayed_work_sync(&ts->prc_work);
+
+	mutex_lock(&ts->state_mutex);
+	if (ts->suspended) {
+		mutex_unlock(&ts->state_mutex);
+		return 0;
+	}
+
+	ts->suspended = true;
+	disable_irq(client->irq);
+	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
+	mutex_unlock(&ts->state_mutex);
+
+	ft3418_release_all_points(ts);
+	return 0;
+}
+
+static int ft3418_do_resume(struct ft3418_data *ts)
+{
+	if (ts->suspended)
+		schedule_work(&ts->resume_work);
+
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+static int ft3418_disp_notifier(struct notifier_block *nb,
+				unsigned long event, void *data)
+{
+	struct ft3418_data *ts = container_of(nb, struct ft3418_data, disp_nb);
+	int *blank = data;
+
+	if (!blank)
+		return NOTIFY_DONE;
+
+	if (event == MTK_DISP_EARLY_EVENT_BLANK &&
+	    *blank == MTK_DISP_BLANK_POWERDOWN)
+		ft3418_do_suspend(ts);
+	else if (event == MTK_DISP_EVENT_BLANK &&
+		 *blank == MTK_DISP_BLANK_UNBLANK)
+		ft3418_do_resume(ts);
+
+	return NOTIFY_OK;
+}
+#else
 static int ft3418_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct ft3418_data *ts = i2c_get_clientdata(client);
 
-	cancel_work_sync(&ts->resume_work);
-	if (ts->suspended)
-		return 0;
-
-	ts->suspended = true;
-	disable_irq(client->irq);
-	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
-
-	return 0;
+	return ft3418_do_suspend(ts);
 }
 
 static int ft3418_resume(struct device *dev)
@@ -707,13 +1040,11 @@ static int ft3418_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct ft3418_data *ts = i2c_get_clientdata(client);
 
-	if (ts->suspended)
-		schedule_work(&ts->resume_work);
-
-	return 0;
+	return ft3418_do_resume(ts);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ft3418_pm_ops, ft3418_suspend, ft3418_resume);
+#endif
 
 static const struct i2c_device_id ft3418_id[] = {
 	{ "ft3418" },
@@ -731,7 +1062,9 @@ static struct i2c_driver ft3418_driver = {
 	.driver = {
 		.name = "focaltech-ft3418",
 		.of_match_table = ft3418_of_match,
+#if !IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
 		.pm = pm_sleep_ptr(&ft3418_pm_ops),
+#endif
 	},
 	.probe = ft3418_probe,
 	.remove = ft3418_remove,
