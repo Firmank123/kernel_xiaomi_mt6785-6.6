@@ -586,7 +586,7 @@ unlock:
 static int exfat_find(struct inode *dir, struct qstr *qname,
 		struct exfat_dir_entry *info)
 {
-	int ret, dentry, count;
+	int ret, dentry;
 	struct exfat_chain cdir;
 	struct exfat_uni_name uni_name;
 	struct super_block *sb = dir->i_sb;
@@ -670,15 +670,6 @@ static int exfat_find(struct inode *dir, struct qstr *qname,
 		return -EIO;
 	}
 
-	if (info->type == TYPE_DIR) {
-		exfat_chain_set(&cdir, info->start_clu,
-				EXFAT_B_TO_CLU(info->size, sbi), info->flags);
-		count = exfat_count_dir_entries(sb, &cdir);
-		if (count < 0)
-			return -EIO;
-
-		info->num_subdirs = count + EXFAT_MIN_SUBDIR;
-	}
 	return 0;
 }
 

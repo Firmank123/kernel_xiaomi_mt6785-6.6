@@ -644,6 +644,18 @@ static int exfat_fill_inode(struct inode *inode, struct exfat_dir_entry *info)
 	inode->i_generation = get_random_u32();
 
 	if (info->attr & EXFAT_ATTR_SUBDIR) { /* directory */
+		if (!info->num_subdirs) {
+			struct exfat_chain cdir;
+			int count;
+
+			exfat_chain_set(&cdir, info->start_clu,
+					EXFAT_B_TO_CLU(info->size, sbi),
+					info->flags);
+			count = exfat_count_dir_entries(inode->i_sb, &cdir);
+			if (count < 0)
+				return -EIO;
+			info->num_subdirs = count + EXFAT_MIN_SUBDIR;
+		}
 		inode->i_generation &= ~1;
 		inode->i_mode = exfat_make_mode(sbi, info->attr, 0777);
 		inode->i_op = &exfat_dir_inode_operations;

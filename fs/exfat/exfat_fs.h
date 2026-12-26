@@ -37,6 +37,8 @@ enum {
 #define EXFAT_HASH_BITS		8
 #define EXFAT_HASH_SIZE		(1UL << EXFAT_HASH_BITS)
 
+#define EXFAT_MAX_RA_SIZE	(128 * 1024)
+
 /*
  * Type Definitions
  */

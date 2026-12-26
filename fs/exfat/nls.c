@@ -653,20 +653,33 @@ static int exfat_load_upcase_table(struct super_block *sb,
 {
 	struct exfat_sb_info *sbi = EXFAT_SB(sb);
 	unsigned int sect_size = sb->s_blocksize;
+	unsigned int ra_count = EXFAT_MAX_RA_SIZE >> sb->s_blocksize_bits;
 	unsigned int i, index = 0;
 	u32 chksum = 0;
 	unsigned char skip = false;
 	unsigned short *upcase_table;
+	sector_t start_sector = sector;
+	sector_t end_sector = sector + num_sectors;
 
 	upcase_table = kvcalloc(UTBL_COUNT, sizeof(unsigned short), GFP_KERNEL);
 	if (!upcase_table)
 		return -ENOMEM;
 
 	sbi->vol_utbl = upcase_table;
-	num_sectors += sector;
 
-	while (sector < num_sectors) {
+	while (sector < end_sector) {
 		struct buffer_head *bh;
+
+		if (!((sector - start_sector) & (ra_count - 1))) {
+			struct blk_plug plug;
+			sector_t s, ra_end = min_t(sector_t, sector + ra_count,
+						   end_sector);
+
+			blk_start_plug(&plug);
+			for (s = sector; s < ra_end; s++)
+				sb_breadahead(sb, s);
+			blk_finish_plug(&plug);
+		}
 
 		bh = sb_bread(sb, sector);
 		if (!bh) {
