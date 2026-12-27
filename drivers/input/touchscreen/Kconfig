@@ -792,6 +792,13 @@ config LCT_TP_GRIP_AREA
 	  Say Y here to expose /proc/tp_grip_area for setting touchscreen
 	  grip/edge suppression orientation from userspace init.
 
+config TOUCHSCREEN_COMMON
+	tristate "Common /sys/touchpanel feature interface"
+	depends on SYSFS
+	help
+	  Say Y here to expose /sys/touchpanel/double_tap for touchscreen
+	  drivers to register double-tap-to-wake controls.
+
 config TOUCHSCREEN_EDT_FT5X06
 	tristate "EDT FocalTech FT5x06 I2C Touchscreen support"
 	depends on I2C

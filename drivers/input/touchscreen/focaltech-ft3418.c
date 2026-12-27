@@ -25,6 +25,7 @@
 #include <linux/input/lct_tp_grip_area.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
+#include <linux/input/tp_common.h>
 #include <linux/input/xiaomi_touch.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -55,6 +56,12 @@
 #define FT3418_REG_FLOW_WORK_CNT	0x91
 #define FT3418_REG_PALM_ENABLE		0x9a
 #define FT3418_REG_PALM_STATUS		0x9b
+#define FT3418_REG_GESTURE_EN		0xd0
+#define FT3418_REG_GESTURE_OUTPUT	0xd3
+
+#define FT3418_GESTURE_DOUBLECLICK	0x24
+#define FT3418_GESTURE_POINTS_MAX	6
+#define FT3418_GESTURE_DATA_LEN		(FT3418_GESTURE_POINTS_MAX * 4 + 4)
 
 #define FT3418_PRC_WAIT_MS		200
 #define FT3418_ESD_CHECK_MS		1000
@@ -90,6 +97,9 @@ struct ft3418_data {
 	struct mutex report_mutex;
 	struct mutex state_mutex;
 	bool suspended;
+	bool gesture_enabled;
+	bool gesture_suspended;
+	bool gesture_wake_enabled;
 	bool charger_mode;
 	bool palm_enabled;
 	int screen_angle;
@@ -359,11 +369,157 @@ static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 		cancel_delayed_work(&ts->prc_work);
 }
 
+static int ft3418_gesture_suspend(struct ft3418_data *ts)
+{
+	struct i2c_client *client = ts->client;
+	u8 state = 0xff;
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		ft3418_reg_write(client, 0xd1, 0xff);
+		ft3418_reg_write(client, 0xd2, 0xff);
+		ft3418_reg_write(client, 0xd5, 0xff);
+		ft3418_reg_write(client, 0xd6, 0xff);
+		ft3418_reg_write(client, 0xd7, 0xff);
+		ft3418_reg_write(client, 0xd8, 0xff);
+		ft3418_reg_write(client, FT3418_REG_GESTURE_EN, 0x01);
+		msleep(1);
+		if (!ft3418_reg_read(client, FT3418_REG_GESTURE_EN, &state, 1) &&
+		    state == 0x01)
+			break;
+	}
+
+	if (i >= 5) {
+		dev_err(&client->dev,
+			"failed to enter gesture suspend, state=0x%02x\n",
+			state);
+		return -EIO;
+	}
+
+	if (enable_irq_wake(client->irq))
+		dev_warn(&client->dev, "enable_irq_wake(%d) failed\n",
+			 client->irq);
+	else
+		ts->gesture_wake_enabled = true;
+
+	ts->gesture_suspended = true;
+	dev_info(&client->dev, "entered gesture suspend\n");
+	return 0;
+}
+
+static void ft3418_gesture_resume(struct ft3418_data *ts)
+{
+	struct i2c_client *client = ts->client;
+	u8 state = 0xff;
+	int i;
+
+	if (ts->gesture_wake_enabled) {
+		if (disable_irq_wake(client->irq))
+			dev_warn(&client->dev, "disable_irq_wake(%d) failed\n",
+				 client->irq);
+		ts->gesture_wake_enabled = false;
+	}
+
+	for (i = 0; i < 5; i++) {
+		ft3418_reg_write(client, FT3418_REG_GESTURE_EN, 0x00);
+		msleep(1);
+		if (!ft3418_reg_read(client, FT3418_REG_GESTURE_EN, &state, 1) &&
+		    state == 0x00)
+			break;
+	}
+
+	if (i >= 5)
+		dev_err(&client->dev,
+			"failed to exit gesture suspend, state=0x%02x\n",
+			state);
+}
+
+static void ft3418_gesture_readdata(struct ft3418_data *ts)
+{
+	struct i2c_client *client = ts->client;
+	u8 buf[FT3418_GESTURE_DATA_LEN] = { 0 };
+	int ret;
+
+	if (!mutex_trylock(&ts->state_mutex))
+		return;
+
+	if (!ts->gesture_suspended || !READ_ONCE(ts->gesture_enabled)) {
+		mutex_unlock(&ts->state_mutex);
+		return;
+	}
+
+	ret = ft3418_reg_read(client, FT3418_REG_GESTURE_EN, &buf[0], 1);
+	if (ret || buf[0] != 0x01) {
+		dev_dbg_ratelimited(&client->dev,
+				    "gesture not enabled in fw (ret=%d, val=0x%02x)\n",
+				    ret, buf[0]);
+		mutex_unlock(&ts->state_mutex);
+		return;
+	}
+
+	ret = ft3418_reg_read(client, FT3418_REG_GESTURE_OUTPUT, &buf[2],
+			      FT3418_GESTURE_DATA_LEN - 2);
+	mutex_unlock(&ts->state_mutex);
+	if (ret) {
+		dev_err_ratelimited(&client->dev,
+				    "gesture data read failed: %d\n", ret);
+		return;
+	}
+
+	if (buf[2] == FT3418_GESTURE_DOUBLECLICK) {
+		dev_info(&client->dev, "double tap gesture detected\n");
+		pm_wakeup_event(&client->dev, 500);
+		input_report_key(ts->input, KEY_WAKEUP, 1);
+		input_sync(ts->input);
+		input_report_key(ts->input, KEY_WAKEUP, 0);
+		input_sync(ts->input);
+	}
+}
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_COMMON)
+static ssize_t ft3418_double_tap_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	struct ft3418_data *ts = g_ft3418;
+
+	return sysfs_emit(buf, "%d\n", ts ? READ_ONCE(ts->gesture_enabled) : 0);
+}
+
+static ssize_t ft3418_double_tap_store(struct kobject *kobj,
+				       struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct ft3418_data *ts = g_ft3418;
+	int val, ret;
+
+	if (!ts)
+		return -ENODEV;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ts->gesture_enabled, !!val);
+	return count;
+}
+
+static struct tp_common_ops ft3418_double_tap_ops = {
+	.show = ft3418_double_tap_show,
+	.store = ft3418_double_tap_store,
+};
+#endif
+
 static irqreturn_t ft3418_irq(int irq, void *data)
 {
 	struct ft3418_data *ts = data;
 	u8 buf[FT3418_FRAME_LEN];
 	int ret;
+
+	if (READ_ONCE(ts->suspended)) {
+		if (READ_ONCE(ts->gesture_suspended))
+			ft3418_gesture_readdata(ts);
+		return IRQ_HANDLED;
+	}
 
 	atomic_inc(&ts->in_irq);
 
@@ -823,6 +979,7 @@ static int ft3418_probe(struct i2c_client *client)
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 2399, 0, 0);
 	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 255, 0, 0);
 	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 15, 0, 0);
+	input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	touchscreen_parse_properties(input, true, &ts->prop);
 
 	error = input_mt_init_slots(input, FT3418_MAX_POINTS, INPUT_MT_DIRECT);
@@ -856,6 +1013,13 @@ static int ft3418_probe(struct i2c_client *client)
 		goto err_regulators;
 
 	g_ft3418 = ts;
+	device_init_wakeup(dev, true);
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_COMMON)
+	error = tp_common_set_double_tap_ops(&ft3418_double_tap_ops);
+	if (error)
+		dev_warn(dev, "failed to register double_tap node: %d\n", error);
+#endif
 
 	if (init_lct_tp_grip_area(ft3418_set_screen_angle, ft3418_get_screen_angle))
 		dev_warn(dev, "failed to init /proc/tp_grip_area\n");
@@ -932,6 +1096,9 @@ static void ft3418_remove(struct i2c_client *client)
 	cancel_work_sync(&ts->charger_work);
 
 	uninit_lct_tp_grip_area();
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_COMMON)
+	tp_common_unregister_double_tap_ops(&ft3418_double_tap_ops);
+#endif
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE)
 	if (ts->tp_dev && get_xiaomi_touch_class()) {
 		device_destroy(get_xiaomi_touch_class(), 0x38);
@@ -942,8 +1109,13 @@ static void ft3418_remove(struct i2c_client *client)
 		g_ft3418 = NULL;
 
 	cancel_work_sync(&ts->resume_work);
-	if (!ts->suspended)
+	if (ts->gesture_wake_enabled) {
+		disable_irq_wake(client->irq);
+		ts->gesture_wake_enabled = false;
+	}
+	if (!ts->suspended || ts->gesture_suspended)
 		disable_irq(client->irq);
+	device_init_wakeup(&client->dev, false);
 	if (ts->vdd)
 		regulator_disable(ts->vdd);
 	if (ts->iovdd)
@@ -955,6 +1127,7 @@ static void ft3418_resume_work(struct work_struct *work)
 	struct ft3418_data *ts = container_of(work, struct ft3418_data,
 					      resume_work);
 	struct i2c_client *client = ts->client;
+	bool was_gesture;
 	u8 id_hi, id_lo;
 
 	mutex_lock(&ts->state_mutex);
@@ -963,6 +1136,11 @@ static void ft3418_resume_work(struct work_struct *work)
 		return;
 	}
 
+	was_gesture = ts->gesture_suspended;
+	ts->gesture_suspended = false;
+	if (was_gesture)
+		ft3418_gesture_resume(ts);
+
 	ft3418_reset(ts);
 	if (ft3418_read_id(ts, &id_hi, &id_lo))
 		dev_err(&client->dev, "not answering after resume\n");
@@ -970,7 +1148,8 @@ static void ft3418_resume_work(struct work_struct *work)
 	ts->esd_flow_hold_cnt = 0;
 	ts->charger_mode = ft3418_is_charger_online();
 	ft3418_restore_state(ts);
-	enable_irq(client->irq);
+	if (!was_gesture)
+		enable_irq(client->irq);
 	schedule_delayed_work(&ts->esd_work,
 			      msecs_to_jiffies(FT3418_ESD_CHECK_MS));
 	mutex_unlock(&ts->state_mutex);
@@ -991,10 +1170,20 @@ static int ft3418_do_suspend(struct ft3418_data *ts)
 	}
 
 	ts->suspended = true;
-	disable_irq(client->irq);
-	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
+	ts->gesture_suspended = false;
+	if (READ_ONCE(ts->gesture_enabled)) {
+		if (!ft3418_gesture_suspend(ts)) {
+			mutex_unlock(&ts->state_mutex);
+			ft3418_release_all_points(ts);
+			return 0;
+		}
+		dev_warn(&client->dev,
+			 "gesture suspend failed, falling back to sleep\n");
+	}
 	mutex_unlock(&ts->state_mutex);
 
+	disable_irq(client->irq);
+	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
 	ft3418_release_all_points(ts);
 	return 0;
 }
