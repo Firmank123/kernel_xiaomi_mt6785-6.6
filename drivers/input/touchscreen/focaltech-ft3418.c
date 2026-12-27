@@ -53,7 +53,6 @@
 #define FT3418_REG_CHARGER_MODE_EN	0x8b
 #define FT3418_REG_ANGLE		0x8c
 #define FT3418_REG_EDGE_FILTER		0x8d
-#define FT3418_REG_FLOW_WORK_CNT	0x91
 #define FT3418_REG_PALM_ENABLE		0x9a
 #define FT3418_REG_PALM_STATUS		0x9b
 #define FT3418_REG_GESTURE_EN		0xd0
@@ -65,7 +64,6 @@
 
 #define FT3418_PRC_WAIT_MS		200
 #define FT3418_ESD_CHECK_MS		1000
-#define FT3418_ESD_HOLD_MAX		5
 
 #define FT3418_CHIP_ID_HI		0x54
 #define FT3418_CHIP_ID_LO		0x52
@@ -103,8 +101,6 @@ struct ft3418_data {
 	bool charger_mode;
 	bool palm_enabled;
 	int screen_angle;
-	u8 esd_flow_cnt_last;
-	u8 esd_flow_hold_cnt;
 	atomic_t in_irq;
 	struct device *tp_dev;
 	struct work_struct resume_work;
@@ -853,8 +849,7 @@ static void ft3418_esd_work(struct work_struct *work)
 	struct ft3418_data *ts = container_of(to_delayed_work(work),
 					      struct ft3418_data, esd_work);
 	struct i2c_client *client = ts->client;
-	u8 chip_id = 0, flow_cnt = 0;
-	bool need_reset = false;
+	u8 chip_id = 0;
 	int ret;
 
 	mutex_lock(&ts->state_mutex);
@@ -863,33 +858,18 @@ static void ft3418_esd_work(struct work_struct *work)
 		return;
 	}
 
+	/*
+	 * Only check chip ID (0xA3) for ESD recovery. The FT3418 firmware on
+	 * this panel keeps reg 0x91 (FLOW_WORK_CNT) at 0x00, so polling it
+	 * triggers a false-positive hard reset (and baseline recalibration)
+	 * every 5 seconds.
+	 */
 	if (!atomic_read(&ts->in_irq) && !ts->tracked_ids) {
 		ret = ft3418_reg_read(client, FT3418_REG_CHIP_ID, &chip_id, 1);
 		if (ret || chip_id != FT3418_CHIP_ID_HI) {
 			dev_warn(&client->dev,
 				 "ESD: bad chip id 0x%02x (ret=%d), resetting\n",
 				 chip_id, ret);
-			need_reset = true;
-		} else {
-			ret = ft3418_reg_read(client, FT3418_REG_FLOW_WORK_CNT,
-					      &flow_cnt, 1);
-			if (!ret) {
-				if (flow_cnt == ts->esd_flow_cnt_last) {
-					if (++ts->esd_flow_hold_cnt >= FT3418_ESD_HOLD_MAX) {
-						dev_warn(&client->dev,
-							 "ESD: flow counter stuck at 0x%02x, resetting\n",
-							 flow_cnt);
-						need_reset = true;
-					}
-				} else {
-					ts->esd_flow_hold_cnt = 0;
-				}
-				ts->esd_flow_cnt_last = flow_cnt;
-			}
-		}
-
-		if (need_reset) {
-			ts->esd_flow_hold_cnt = 0;
 			disable_irq(client->irq);
 			ft3418_reset(ts);
 			ft3418_restore_state(ts);
@@ -1145,7 +1125,6 @@ static void ft3418_resume_work(struct work_struct *work)
 	if (ft3418_read_id(ts, &id_hi, &id_lo))
 		dev_err(&client->dev, "not answering after resume\n");
 	ts->suspended = false;
-	ts->esd_flow_hold_cnt = 0;
 	ts->charger_mode = ft3418_is_charger_online();
 	ft3418_restore_state(ts);
 	if (!was_gesture)
