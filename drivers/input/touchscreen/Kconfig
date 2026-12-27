@@ -779,6 +779,26 @@ config TOUCHSCREEN_FOCALTECH_FT3418
 	  To compile this driver as a module, choose M here: the module will be
 	  called focaltech-ft3418.
 
+config TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	tristate "Xiaomi touch feature and palm sensor bridge"
+	help
+	  Say Y here to enable /dev/xiaomi-touch and
+	  /sys/class/touch/touch_dev/palm_sensor for Xiaomi touch drivers.
+
+config LCT_TP_GRIP_AREA
+	tristate "Longcheer /proc/tp_grip_area touchscreen rotation bridge"
+	depends on PROC_FS
+	help
+	  Say Y here to expose /proc/tp_grip_area for setting touchscreen
+	  grip/edge suppression orientation from userspace init.
+
+config TOUCHSCREEN_COMMON
+	tristate "Common /sys/touchpanel feature interface"
+	depends on SYSFS
+	help
+	  Say Y here to expose /sys/touchpanel/double_tap for touchscreen
+	  drivers to register double-tap-to-wake controls.
+
 config TOUCHSCREEN_EDT_FT5X06
 	tristate "EDT FocalTech FT5x06 I2C Touchscreen support"
 	depends on I2C
